@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
 
 import cv2
@@ -20,26 +21,45 @@ def minmax_normalize(features: np.ndarray) -> np.ndarray:
     return (features - mins) / spans
 
 
+def assign_clusters(data: np.ndarray, centroids: np.ndarray, sample_norms: np.ndarray) -> np.ndarray:
+    labels = np.empty(len(data), dtype=np.intp)
+    center_norms = np.einsum("ij,ij->i", centroids, centroids)
+    batch_size = max(1, min(32_768, 1_000_000 // len(centroids)))
+    for start in range(0, len(data), batch_size):
+        stop = start + batch_size
+        # Squared Euclidean distances without allocating samples × clusters × features.
+        distances = data[start:stop] @ centroids.T
+        distances *= -2
+        distances += sample_norms[start:stop, None]
+        distances += center_norms
+        labels[start:stop] = np.argmin(distances, axis=1)
+    return labels
+
+
 def kmeans(data: np.ndarray, k: int, tolerance: float = 1e-4, max_iterations: int = 200, seed: int = 42) -> tuple[np.ndarray, np.ndarray]:
+    data = np.asarray(data, dtype=np.float64)
+    if data.ndim != 2 or not data.shape[1] or not np.isfinite(data).all():
+        raise ValueError("K-means requires a finite samples-by-features matrix")
     if k <= 0 or k > len(data):
-        raise ValueError("k must be between 1 and the number of samples")
+        raise ValueError(f"Cluster count must be between 1 and the number of samples ({len(data)})")
+    if max_iterations < 1 or not np.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("Maximum iterations and tolerance must be positive")
     rng = np.random.default_rng(seed)
     centroids = data[rng.choice(len(data), size=k, replace=False)].copy()
+    sample_norms = np.einsum("ij,ij->i", data, data)
     for _ in range(max_iterations):
-        distances = np.linalg.norm(data[:, None, :] - centroids[None, :, :], axis=2)
-        labels = np.argmin(distances, axis=1)
+        labels = assign_clusters(data, centroids, sample_norms)
+        counts = np.bincount(labels, minlength=k)
+        nonempty = counts > 0
         new_centroids = centroids.copy()
-        for cluster_id in range(k):
-            members = data[labels == cluster_id]
-            if len(members):
-                new_centroids[cluster_id] = members.mean(axis=0)
+        for feature, values in enumerate(data.T):
+            sums = np.bincount(labels, weights=values, minlength=k)
+            new_centroids[nonempty, feature] = sums[nonempty] / counts[nonempty]
         shift = np.linalg.norm(new_centroids - centroids)
         centroids = new_centroids
         if shift < tolerance:
             break
-    distances = np.linalg.norm(data[:, None, :] - centroids[None, :, :], axis=2)
-    labels = np.argmin(distances, axis=1)
-    return labels, centroids
+    return assign_clusters(data, centroids, sample_norms), centroids
 
 
 def pixel_features(image_rgb: np.ndarray, include_spatial: bool) -> np.ndarray:
@@ -54,8 +74,12 @@ def pixel_features(image_rgb: np.ndarray, include_spatial: bool) -> np.ndarray:
 
 
 def superpixel_features(image_rgb: np.ndarray, n_segments: int) -> tuple[np.ndarray, np.ndarray]:
+    if n_segments <= 0:
+        raise ValueError("Superpixel count must be positive")
     image_float = image_rgb.astype(np.float32) / 255.0
     segments = slic(image_float, n_segments=n_segments, compactness=10, sigma=1, start_label=0)
+    _, segment_indices = np.unique(segments, return_inverse=True)
+    segments = segment_indices.reshape(segments.shape)
     gray = rgb2gray(image_float)
     real, imag = gabor(gray, frequency=0.25)
     magnitude = np.sqrt(real**2 + imag**2)
@@ -66,8 +90,8 @@ def superpixel_features(image_rgb: np.ndarray, n_segments: int) -> tuple[np.ndar
         mean_rgb = pixels.mean(axis=0)
         histograms = []
         for channel in range(3):
-            hist, _ = np.histogram(pixels[:, channel], bins=16, range=(0.0, 1.0), density=True)
-            histograms.append(hist)
+            hist, _ = np.histogram(pixels[:, channel], bins=16, range=(0.0, 1.0))
+            histograms.append(hist / len(pixels))
         texture = np.array([magnitude[mask].mean(), magnitude[mask].std()])
         features.append(np.concatenate([mean_rgb, *histograms, texture]))
     return minmax_normalize(np.vstack(features)), segments
@@ -81,6 +105,8 @@ def colorize_labels(labels: np.ndarray, shape: tuple[int, int], seed: int) -> np
 
 
 def segment_image(image_bgr: np.ndarray, mode: str, clusters: int, superpixels: int, seed: int) -> tuple[np.ndarray, np.ndarray | None]:
+    if mode not in {"superpixel", "pixel-rgb", "pixel-rgbxy"}:
+        raise ValueError(f"Unknown segmentation mode: {mode}")
     image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
     h, w = image_rgb.shape[:2]
     if mode == "superpixel":
@@ -107,7 +133,7 @@ def save_comparison(image_bgr: np.ndarray, clustered_rgb: np.ndarray, boundary_r
         raise OSError(f"Could not write {output}")
 
 
-def parse_args() -> argparse.Namespace:
+def main() -> None:
     parser = argparse.ArgumentParser(description="Unsupervised image segmentation")
     parser.add_argument("--input", type=Path, required=True, help="Directory of input images")
     parser.add_argument("--output", type=Path, default=Path("outputs"))
@@ -115,23 +141,36 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--clusters", type=int, default=5)
     parser.add_argument("--superpixels", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
-    return parser.parse_args()
-
-
-def main() -> None:
-    args = parse_args()
-    paths = sorted(p for p in args.input.iterdir() if p.suffix.lower() in IMAGE_EXTENSIONS)
-    if not paths:
-        raise ValueError(f"No images found in {args.input}")
-    for path in paths:
-        image = cv2.imread(str(path), cv2.IMREAD_COLOR)
-        if image is None:
-            print(f"Skipping unreadable image: {path}")
-            continue
-        clustered, boundary = segment_image(image, args.mode, args.clusters, args.superpixels, args.seed)
-        destination = args.output / f"{path.stem}_{args.mode}.jpg"
-        save_comparison(image, clustered, boundary, destination)
-        print(f"Saved {destination}")
+    parser.add_argument("--max-side", type=int, help="Downscale images with a longer side above this size")
+    args = parser.parse_args()
+    if args.max_side is not None and args.max_side < 1:
+        parser.error("--max-side must be positive")
+    try:
+        paths = sorted(p for p in args.input.iterdir() if p.is_file() and p.suffix.lower() in IMAGE_EXTENSIONS)
+        if not paths:
+            raise ValueError(f"No images found in {args.input}")
+        keep_extensions = len({path.stem for path in paths}) != len(paths)
+        written = 0
+        for path in paths:
+            image = cv2.imread(str(path), cv2.IMREAD_COLOR)
+            if image is None:
+                print(f"Skipping unreadable image: {path}", file=sys.stderr)
+                continue
+            longest_side = max(image.shape[:2])
+            if args.max_side is not None and longest_side > args.max_side:
+                scale = args.max_side / longest_side
+                size = tuple(max(1, round(side * scale)) for side in image.shape[1::-1])
+                image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
+            clustered, boundary = segment_image(image, args.mode, args.clusters, args.superpixels, args.seed)
+            name = path.name if keep_extensions else path.stem
+            destination = args.output / f"{name}_{args.mode}.jpg"
+            save_comparison(image, clustered, boundary, destination)
+            written += 1
+            print(f"Saved {destination}")
+        if not written:
+            raise ValueError(f"No readable images found in {args.input}")
+    except (ValueError, OSError, cv2.error) as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":
