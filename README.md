@@ -36,3 +36,5 @@ python -m unittest discover -s tests
 ## Credits
 
 The example photograph is by Rachel Michetti, courtesy of Pikolo Espresso Bar, released under CC0 and distributed through [scikit-image](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.coffee). See [LICENSE](LICENSE) for the source code.
+
+CI checks installation, dependency compatibility, unit tests and CLI examples on Python 3.12 for each push and pull request. You can also run it from the Actions tab.
