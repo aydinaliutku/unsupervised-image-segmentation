@@ -2,9 +2,9 @@
 
 Explore three ways to turn an image into regions without labels. The core is a custom NumPy K-means implementation, paired with color, spatial, or texture features.
 
-![Coffee photograph, five clustered regions, and SLIC boundaries](examples/coffee_superpixel.jpg)
+![Coffee and cat photographs compared across RGB, RGB plus position, and SLIC plus texture segmentation](examples/mode-comparison.jpg)
 
-The panels show the input, cluster map, and SLIC superpixel boundaries from left to right. The colors identify clusters within this image.
+Both rows use five clusters and the same seed across modes. RGB alone can join distant pixels of similar color. Adding position makes cluster assignments spatially sensitive. The superpixel mode groups adjacent pixels before comparing regional color and texture features. Cluster colors are identifiers for each run.
 
 ## Quick start
 
@@ -29,12 +29,38 @@ python src/segment.py --input examples/images --output outputs/demo --mode pixel
 
 The custom K-means code assigns samples in batches to bound the size of its distance matrix. A fixed seed controls initial centers and display colors. SLIC can return fewer regions than requested, so lower `--clusters` if an image has too few superpixels. Regions are grouped by feature similarity and a cluster can cover several disconnected parts of an image.
 
+## Reuse the label map
+
+```bash
+python src/segment.py --input examples/images --output outputs/labels --mode superpixel --clusters 5 --save-labels
+```
+
+`--save-labels` adds an `int32` NumPy array beside each JPEG. Its shape is the processed image's height and width, including any resizing from `--max-side`. The entries are zero-based cluster IDs.
+
+## CPU and memory comparison
+
+```bash
+for mode in pixel-rgb pixel-rgbxy superpixel; do
+  python benchmark.py --mode "$mode"
+done
+```
+
+Each [Linux run](examples/segmentation-benchmark.json) processes the same two images at a 360 px maximum side. Wall time includes loading, segmentation, and JPEG output. Peak RSS measures the full process.
+
+| Mode | Wall time (s) | Peak RSS (MiB) |
+| --- | ---: | ---: |
+| RGB | 0.85 | 110.7 |
+| RGB + position | 0.79 | 116.2 |
+| SLIC + texture | 1.16 | 112.1 |
+
+## Verify
+
 ```bash
 python -m unittest discover -s tests
 ```
 
 ## Credits
 
-The example photograph is by Rachel Michetti, courtesy of Pikolo Espresso Bar, released under CC0 and distributed through [scikit-image](https://scikit-image.org/docs/stable/api/skimage.data.html#skimage.data.coffee). See [LICENSE](LICENSE) for the source code.
+The coffee photograph is by Rachel Michetti, courtesy of Pikolo Espresso Bar. The Chelsea photograph is by Stefan van der Walt. Both are distributed under CC0 through [scikit-image's sample data](https://scikit-image.org/docs/stable/api/skimage.data.html). See [LICENSE](LICENSE) for the source code.
 
 CI checks installation, dependency compatibility, unit tests and CLI examples on Python 3.12 for each push and pull request. You can also run it from the Actions tab.
