@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -19,6 +20,7 @@ class SegmentationWorkflowTests(unittest.TestCase):
                             sys.executable, "src/segment.py", "--input", "examples/images",
                             "--output", temporary, "--mode", mode, "--clusters", "3",
                             "--superpixels", "50", "--max-side", "120",
+                            "--save-labels",
                         ],
                         cwd=ROOT, capture_output=True, text=True, timeout=60,
                     )
@@ -27,3 +29,7 @@ class SegmentationWorkflowTests(unittest.TestCase):
                     self.assertIsNotNone(image)
                     panels = 3 if mode == "superpixel" else 2
                     self.assertEqual(image.shape[:2], (80, 120 * panels))
+                    labels = np.load(Path(temporary) / f"coffee_{mode}_labels.npy", allow_pickle=False)
+                    self.assertEqual(labels.shape, (80, 120))
+                    self.assertEqual(labels.dtype, np.int32)
+                    self.assertTrue(np.all((labels >= 0) & (labels < 3)))

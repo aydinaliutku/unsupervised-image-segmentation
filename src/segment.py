@@ -104,7 +104,9 @@ def colorize_labels(labels: np.ndarray, shape: tuple[int, int], seed: int) -> np
     return palette[labels].reshape(shape[0], shape[1], 3)
 
 
-def segment_image(image_bgr: np.ndarray, mode: str, clusters: int, superpixels: int, seed: int) -> tuple[np.ndarray, np.ndarray | None]:
+def segment_and_render(
+    image_bgr: np.ndarray, mode: str, clusters: int, superpixels: int, seed: int,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
     if mode not in {"superpixel", "pixel-rgb", "pixel-rgbxy"}:
         raise ValueError(f"Unknown segmentation mode: {mode}")
     image_rgb = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2RGB)
@@ -112,14 +114,18 @@ def segment_image(image_bgr: np.ndarray, mode: str, clusters: int, superpixels: 
     if mode == "superpixel":
         features, segments = superpixel_features(image_rgb, superpixels)
         labels, _ = kmeans(features, clusters, seed=seed)
-        segment_labels = labels[segments]
-        clustered = colorize_labels(segment_labels.reshape(-1), (h, w), seed)
+        labels = labels[segments]
         boundary = (mark_boundaries(image_rgb, segments) * 255).astype(np.uint8)
-        return clustered, boundary
-    include_spatial = mode == "pixel-rgbxy"
-    features = pixel_features(image_rgb, include_spatial)
-    labels, _ = kmeans(features, clusters, seed=seed)
-    return colorize_labels(labels, (h, w), seed), None
+    else:
+        features = pixel_features(image_rgb, include_spatial=mode == "pixel-rgbxy")
+        labels, _ = kmeans(features, clusters, seed=seed)
+        boundary = None
+    return colorize_labels(labels.reshape(-1), (h, w), seed), boundary, labels.reshape(h, w)
+
+
+def segment_image(image_bgr: np.ndarray, mode: str, clusters: int, superpixels: int, seed: int) -> tuple[np.ndarray, np.ndarray | None]:
+    clustered, boundary, _ = segment_and_render(image_bgr, mode, clusters, superpixels, seed)
+    return clustered, boundary
 
 
 def save_comparison(image_bgr: np.ndarray, clustered_rgb: np.ndarray, boundary_rgb: np.ndarray | None, output: Path) -> None:
@@ -142,6 +148,7 @@ def main() -> None:
     parser.add_argument("--superpixels", type=int, default=500)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-side", type=int, help="Downscale images with a longer side above this size")
+    parser.add_argument("--save-labels", action="store_true", help="Save a per-pixel integer cluster ID array beside each JPEG")
     args = parser.parse_args()
     if args.max_side is not None and args.max_side < 1:
         parser.error("--max-side must be positive")
@@ -161,10 +168,12 @@ def main() -> None:
                 scale = args.max_side / longest_side
                 size = tuple(max(1, round(side * scale)) for side in image.shape[1::-1])
                 image = cv2.resize(image, size, interpolation=cv2.INTER_AREA)
-            clustered, boundary = segment_image(image, args.mode, args.clusters, args.superpixels, args.seed)
+            clustered, boundary, labels = segment_and_render(image, args.mode, args.clusters, args.superpixels, args.seed)
             name = path.name if keep_extensions else path.stem
             destination = args.output / f"{name}_{args.mode}.jpg"
             save_comparison(image, clustered, boundary, destination)
+            if args.save_labels:
+                np.save(destination.with_name(f"{destination.stem}_labels.npy"), labels.astype(np.int32), allow_pickle=False)
             written += 1
             print(f"Saved {destination}")
         if not written:
